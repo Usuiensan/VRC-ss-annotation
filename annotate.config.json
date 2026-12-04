@@ -1,10 +1,10 @@
 {
-  "placeholderAuthorName": "TestUser",
+  "placeholderAuthorName": "うすいえんさん",
   "outputDir": "./output_test",
-  "dateFormat": "2006-01-02 MON",
+  "dateFormat": "2006-01-02 Mon",
   "fonts": {
-    "monoFont": "D:\\新しいフォルダー\\新しいフォルダー\\BIZUDPGothic-Regular.ttf",
-    "mainFont": "D:\\新しいフォルダー\\新しいフォルダー\\BIZUDPGothic-Regular.ttf",
+    "monoFont": "C:\\private\\VRC-ss-annotation\\MPLUSRounded1c-Regular.ttf",
+    "mainFont": "C:\\private\\VRC-ss-annotation\\MPLUSRounded1c-Regular.ttf",
     "fallbackFonts": []
   },
   "iconPath": "./icon",
@@ -24,12 +24,29 @@
     "backgroundColorDark": "000000"
   },
   "image": {
-    "darkThreshold": 0.9,
+    "darkThreshold": 0,
     "qrScaleFactor": 4,
     "qrRightPadding": 56,
     "webpCompressionQuality": 90,
     "webpLossless": true,
     "outputFormat": "auto",
     "supportedInputExtensions": [".png", ".webp", ".jpg", ".jpeg"]
+  },
+  "barcode_scan": {
+    "enabled": true,
+    "formats": "all",
+    "open_url_in_browser": true,
+    "open_url_in_batch": false,
+    "max_urls_per_image": 3,
+    "append_non_url_to_eagle_comment": true,
+    "record_url_in_eagle": true,
+    "try_rotate": true,
+    "try_invert": true,
+    "try_harder": true,
+    "try_downscale": true,
+    "downscale_threshold": 500,
+    "downscale_factor": 3,
+    "min_line_count": 3,
+    "max_symbols": 16
   }
 }

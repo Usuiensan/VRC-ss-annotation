@@ -105,6 +105,7 @@ func getDefaultConfig() *Config {
 		Notifications: NotificationConfig{
 			ToastEnabled: &defaultToastEnabled,
 		},
+		BarcodeScan: defaultBarcodeScanConfig(),
 	}
 }
 
@@ -265,6 +266,7 @@ func mergeConfig(def, override *Config) *Config {
 	if override.Notifications.ToastEnabled != nil {
 		def.Notifications.ToastEnabled = override.Notifications.ToastEnabled
 	}
+	def.BarcodeScan = mergeBarcodeScanConfig(def.BarcodeScan, override.BarcodeScan)
 	return def
 }
 
@@ -340,8 +342,20 @@ func eagleEnabled() bool {
 }
 
 func buildPhotoRecord(path string, sourceType SourceType) PhotoRecord {
-	meta, err := readVRChatExifPNG(path, true, true)
-	record := PhotoRecord{SourcePath: path, SourceType: sourceType}
+	return buildPhotoRecordWithRaw(path, sourceType, nil)
+}
+
+func buildPhotoRecordWithRaw(path string, sourceType SourceType, rawData []byte) PhotoRecord {
+	var (
+		meta map[string]interface{}
+		err  error
+	)
+	if len(rawData) > 0 {
+		meta, err = readVRChatExifBytes(path, rawData, true, true)
+	} else {
+		meta, err = readVRChatExifPNG(path, true, true)
+	}
+	record := PhotoRecord{SourcePath: path, SourceType: sourceType, rawImageBytes: rawData}
 	if err == nil {
 		record.WorldID, _ = meta["worldID"].(string)
 		record.WorldName, _ = meta["worldName"].(string)
@@ -1334,6 +1348,10 @@ func watchPhotoRoot() error {
 }
 
 func processWatchedFile(path string, force bool) ProcessStateEntry {
+	return processWatchedFileWithBatch(path, force, false)
+}
+
+func processWatchedFileWithBatch(path string, force bool, isBatch bool) ProcessStateEntry {
 	absPath, _ := filepath.Abs(path)
 	if isVRChatPrintCameraCopy(absPath) {
 		entry := skippedProcessState(absPath)
@@ -1344,10 +1362,34 @@ func processWatchedFile(path string, force bool) ProcessStateEntry {
 		return skippedProcessState(absPath)
 	}
 	sourceType := classifySourceType(absPath)
-	record := buildPhotoRecord(absPath, sourceType)
+
+	rawBytes, decodedImg, decodedFmt, _ := loadSharedImage(absPath)
+	record := buildPhotoRecordWithRaw(absPath, sourceType, rawBytes)
+	record.decodedImage = decodedImg
+	record.decodedFormat = decodedFmt
+	record.rawImageBytes = rawBytes
+
+	if appConfig.BarcodeScan.IsEnabled() {
+		if err := populateRecordBarcodes(&record, appConfig.BarcodeScan, nil); err != nil {
+			appendLog(fmt.Sprintf("バーコード読み取りエラー (%s): %v", absPath, err))
+		} else if len(record.Barcodes) > 0 {
+			logDetectedBarcodes(absPath, record.Barcodes)
+		}
+	}
+
 	entry := processStateForRecord(record)
 
 	processEagleExport(&entry, record)
+	if len(record.Barcodes) > 0 {
+		urlRes := openDetectedBarcodeURLs(record.Barcodes, appConfig.BarcodeScan, isBatch, nil)
+		for _, u := range urlRes.OpenedURLs {
+			appendLog(fmt.Sprintf("バーコードURLをブラウザで開きました (%s): %s", absPath, u))
+		}
+		for _, err := range urlRes.Errors {
+			appendLog(fmt.Sprintf("バーコードURL起動失敗 (%s): %v", absPath, err))
+		}
+	}
+
 	outputPath, err := exportToAmazon(record)
 	entry.OutputPath = outputPath
 	if err != nil {
@@ -1398,7 +1440,7 @@ func exportPhotoToAmazon(record PhotoRecord, outputDir, outputPath string) (stri
 		worldURL = worldURLForID(record.WorldID)
 	}
 	worldIconName := worldIconNameForRecord(record)
-	if err := addMetadataToImageWithWorldIconAndOutputDir(record.SourcePath, record.ShootDate, record.WorldName, record.AuthorName, "", worldURL, worldIconName, outputDir); err != nil {
+	if err := addMetadataToImageDecoded(record.SourcePath, record.ShootDate, record.WorldName, record.AuthorName, "", worldURL, worldIconName, outputDir, record.rawImageBytes, record.decodedImage); err != nil {
 		return outputPath, err
 	}
 	format := determineOutputFormat(record.SourcePath, appConfig.Image.OutputFormat)
@@ -1410,7 +1452,7 @@ func exportPrintToAmazon(record PhotoRecord, outputPath string) (string, error) 
 		return exportUnmodifiedToAmazon(record.SourcePath, outputPath)
 	}
 	worldURL := worldURLForID(record.WorldID)
-	return outputPath, addRMQROnlyCopy(record.SourcePath, outputPath, worldURL)
+	return outputPath, addRMQROnlyCopyDecoded(record.SourcePath, outputPath, worldURL, record.decodedImage, record.decodedFormat)
 }
 
 func exportUnmodifiedToAmazon(sourcePath, outputPath string) (string, error) {
@@ -1418,14 +1460,23 @@ func exportUnmodifiedToAmazon(sourcePath, outputPath string) (string, error) {
 }
 
 func addRMQROnlyCopy(sourcePath, outputPath, worldURL string) error {
-	file, err := os.Open(sourcePath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-	img, format, err := image.Decode(file)
-	if err != nil {
-		return err
+	return addRMQROnlyCopyDecoded(sourcePath, outputPath, worldURL, nil, "")
+}
+
+func addRMQROnlyCopyDecoded(sourcePath, outputPath, worldURL string, decodedImg image.Image, decodedFormat string) error {
+	img := decodedImg
+	format := decodedFormat
+	if img == nil {
+		file, err := os.Open(sourcePath)
+		if err != nil {
+			return err
+		}
+		defer file.Close()
+		var decodeErr error
+		img, format, decodeErr = image.Decode(file)
+		if decodeErr != nil {
+			return decodeErr
+		}
 	}
 	bounds := img.Bounds()
 	outImg := image.NewRGBA(bounds)
@@ -1518,7 +1569,7 @@ func retryFailed() error {
 			if _, err := os.Stat(entry.SourcePath); err != nil {
 				continue
 			}
-			processWatchedFile(entry.SourcePath, true)
+			processWatchedFileWithBatch(entry.SourcePath, true, true)
 			count++
 		}
 	}
@@ -1555,7 +1606,7 @@ func reprocessState() error {
 			missing++
 			continue
 		}
-		processWatchedFile(entry.SourcePath, true)
+		processWatchedFileWithBatch(entry.SourcePath, true, true)
 		count++
 	}
 	fmt.Printf("watch-state.jsonl から %d 件を再処理しました（見つからないファイル %d 件）\n", count, missing)
@@ -1665,12 +1716,33 @@ func main() {
 			fmt.Println("画像ファイルをドラッグ＆ドロップしてください。")
 			return
 		}
+		isBatch := len(paths) > 1
 		jobs := make(chan string)
 		var wg sync.WaitGroup
 		worker := func() {
 			defer wg.Done()
 			for path := range jobs {
-				record := buildPhotoRecord(path, classifySourceType(path))
+				rawBytes, decodedImg, decodedFmt, _ := loadSharedImage(path)
+				record := buildPhotoRecordWithRaw(path, classifySourceType(path), rawBytes)
+				record.decodedImage = decodedImg
+				record.decodedFormat = decodedFmt
+				record.rawImageBytes = rawBytes
+
+				if appConfig.BarcodeScan.IsEnabled() {
+					if err := populateRecordBarcodes(&record, appConfig.BarcodeScan, nil); err != nil {
+						appendLog(fmt.Sprintf("バーコード読み取りエラー (%s): %v", path, err))
+					} else if len(record.Barcodes) > 0 {
+						logDetectedBarcodes(path, record.Barcodes)
+						urlRes := openDetectedBarcodeURLs(record.Barcodes, appConfig.BarcodeScan, isBatch, nil)
+						for _, u := range urlRes.OpenedURLs {
+							appendLog(fmt.Sprintf("バーコードURLをブラウザで開きました (%s): %s", path, u))
+						}
+						for _, err := range urlRes.Errors {
+							appendLog(fmt.Sprintf("バーコードURL起動失敗 (%s): %v", path, err))
+						}
+					}
+				}
+
 				var worldURL string
 				if record.WorldID == "" {
 					msg := fmt.Sprintf("警告 (%s): ワールドIDが見つかりません（日時のみ表示）", path)
@@ -1681,7 +1753,7 @@ func main() {
 					worldURL = worldURLForID(record.WorldID)
 				}
 				worldIconName := worldIconNameForRecord(record)
-				if err := addMetadataToImageWithWorldIcon(path, record.ShootDate, record.WorldName, record.AuthorName, "", worldURL, worldIconName); err != nil {
+				if err := addMetadataToImageDecoded(path, record.ShootDate, record.WorldName, record.AuthorName, "", worldURL, worldIconName, "", record.rawImageBytes, record.decodedImage); err != nil {
 					msg := fmt.Sprintf("画像処理エラー (%s): %v", path, err)
 					fmt.Fprintln(os.Stderr, msg)
 					appendLog(msg)
@@ -2086,7 +2158,10 @@ func readVRChatExifPNG(filename string, jsonOut, noHuman bool) (map[string]inter
 		fmt.Fprintf(os.Stderr, "ファイル読み込み失敗: %v\n", err)
 		return nil, err
 	}
+	return readVRChatExifBytes(filename, data, jsonOut, noHuman)
+}
 
+func readVRChatExifBytes(filename string, data []byte, jsonOut, noHuman bool) (map[string]interface{}, error) {
 	var humanOut io.Writer = os.Stdout
 	if jsonOut {
 		humanOut = os.Stderr
@@ -2248,23 +2323,26 @@ func addMetadataToImageWithWorldIcon(imagePath string, date string, worldName st
 // addMetadataToImageWithWorldIconAndOutputDir keeps output selection explicit.
 // An empty override preserves the normal config-based destination behavior.
 func addMetadataToImageWithWorldIconAndOutputDir(imagePath string, date string, worldName string, authorName string, authorID string, worldURL string, worldIconName string, outputDirOverride string) error {
-	// 元のファイルデータを読み込み（メタデータ取得用）
-	origData, err := os.ReadFile(imagePath)
-	if err != nil {
-		return err
+	return addMetadataToImageDecoded(imagePath, date, worldName, authorName, authorID, worldURL, worldIconName, outputDirOverride, nil, nil)
+}
+
+// addMetadataToImageDecoded reuses already-loaded raw bytes and decoded pixel data when provided,
+// avoiding redundant disk reads and image decoding across barcode scanning and annotation rendering.
+func addMetadataToImageDecoded(imagePath string, date string, worldName string, authorName string, authorID string, worldURL string, worldIconName string, outputDirOverride string, origData []byte, decodedImg image.Image) error {
+	var err error
+	if len(origData) == 0 {
+		origData, err = os.ReadFile(imagePath)
+		if err != nil {
+			return err
+		}
 	}
 
-	// 画像を読み込む
-	file, err := os.Open(imagePath)
-	if err != nil {
-		return err
-	}
-	defer file.Close()
-
-	// 画像をデコード
-	img, _, err := image.Decode(file)
-	if err != nil {
-		return err
+	img := decodedImg
+	if img == nil {
+		img, _, err = image.Decode(bytes.NewReader(origData))
+		if err != nil {
+			return err
+		}
 	}
 
 	bounds := img.Bounds()
@@ -2280,12 +2358,6 @@ func addMetadataToImageWithWorldIconAndOutputDir(imagePath string, date string, 
 				return err
 			}
 			outputPath := filepath.Join(outputDir, filepath.Base(imagePath))
-
-			// 元画像をコピー
-			origData, err := os.ReadFile(imagePath)
-			if err != nil {
-				return err
-			}
 			return os.WriteFile(outputPath, origData, 0644)
 		}
 

@@ -58,5 +58,22 @@
   },
   "notifications": {
     "toastEnabled": true
+  },
+  "barcode_scan": {
+    "enabled": true,
+    "formats": "all",
+    "open_url_in_browser": true,
+    "open_url_in_batch": false,
+    "max_urls_per_image": 3,
+    "append_non_url_to_eagle_comment": true,
+    "record_url_in_eagle": true,
+    "try_rotate": true,
+    "try_invert": true,
+    "try_harder": true,
+    "try_downscale": true,
+    "downscale_threshold": 500,
+    "downscale_factor": 3,
+    "min_line_count": 3,
+    "max_symbols": 16
   }
 }

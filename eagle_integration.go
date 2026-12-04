@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path/filepath"
 	"strings"
 	"time"
@@ -106,6 +107,11 @@ func buildEagleRequest(record PhotoRecord) eagleAddRequest {
 		}
 		req.Annotation = strings.Join(lines, "\n")
 	}
+	barcodeCfg := defaultBarcodeScanConfig()
+	if appConfig != nil {
+		barcodeCfg = appConfig.BarcodeScan
+	}
+	applyBarcodesToEagleRequest(&req, record.Barcodes, barcodeCfg)
 	return req
 }
 
@@ -137,4 +143,132 @@ func testEagleConnection() error {
 	}
 	fmt.Printf("Eagle API 接続成功: %s\n", resp.Status)
 	return nil
+}
+
+type eagleItemInfo struct {
+	ID         string `json:"id"`
+	Annotation string `json:"annotation"`
+	URL        string `json:"url"`
+	Website    string `json:"website"`
+}
+
+func (info eagleItemInfo) existingURL() string {
+	if s := strings.TrimSpace(info.URL); s != "" {
+		return s
+	}
+	return strings.TrimSpace(info.Website)
+}
+
+type eagleUpdateRequest struct {
+	ID         string  `json:"id"`
+	Annotation *string `json:"annotation,omitempty"`
+	URL        *string `json:"url,omitempty"`
+}
+
+func fetchEagleItemInfo(itemID string) (eagleItemInfo, error) {
+	base := strings.TrimRight(appConfig.Eagle.BaseURL, "/")
+	endpoint := base + "/api/item/info?id=" + url.QueryEscape(itemID)
+	resp, err := (&http.Client{Timeout: 10 * time.Second}).Get(endpoint)
+	if err != nil {
+		return eagleItemInfo{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		return eagleItemInfo{}, fmt.Errorf("Eagleアイテム情報取得エラー (%s): %s", resp.Status, strings.TrimSpace(string(data)))
+	}
+	var result struct {
+		Status  string        `json:"status"`
+		Message string        `json:"message"`
+		Data    eagleItemInfo `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+		return eagleItemInfo{}, fmt.Errorf("Eagleアイテム情報応答の解析失敗: %w", err)
+	}
+	if !strings.EqualFold(result.Status, "success") {
+		msg := result.Message
+		if msg == "" {
+			msg = "詳細なし"
+		}
+		return eagleItemInfo{}, fmt.Errorf("Eagleアイテム情報取得APIエラー: %s", msg)
+	}
+	return result.Data, nil
+}
+
+func updateEagleItemMetadata(req eagleUpdateRequest) error {
+	body, err := json.Marshal(req)
+	if err != nil {
+		return err
+	}
+	base := strings.TrimRight(appConfig.Eagle.BaseURL, "/")
+	client := &http.Client{Timeout: 10 * time.Second}
+
+	endpoints := []string{
+		base + "/api/item/update",
+		base + "/api/v2/item/update",
+	}
+	var lastErr error
+	for idx, endpoint := range endpoints {
+		resp, err := client.Post(endpoint, "application/json", bytes.NewReader(body))
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 2048))
+		_ = resp.Body.Close()
+		if resp.StatusCode == http.StatusNotFound && idx < len(endpoints)-1 {
+			continue
+		}
+		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+			return fmt.Errorf("Eagleアイテム更新エラー (%s): %s", resp.Status, strings.TrimSpace(string(data)))
+		}
+		var result struct {
+			Status  string `json:"status"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(data, &result); err == nil && result.Status != "" && !strings.EqualFold(result.Status, "success") {
+			msg := result.Message
+			if msg == "" {
+				msg = "詳細なし"
+			}
+			return fmt.Errorf("Eagleアイテム更新APIエラー: %s", msg)
+		}
+		return nil
+	}
+	if lastErr != nil {
+		return lastErr
+	}
+	return fmt.Errorf("Eagleアイテム更新エンドポイントに接続できませんでした")
+}
+
+// appendBarcodesToExistingEagleItem fetches an existing Eagle item's metadata and appends
+// barcode results to its annotation (and sets url only if empty) without overwriting
+// existing comments or duplicating lines already present.
+func appendBarcodesToExistingEagleItem(itemID string, detections []BarcodeDetection, cfg BarcodeScanConfig) (bool, error) {
+	if strings.TrimSpace(itemID) == "" || len(detections) == 0 {
+		return false, nil
+	}
+	info, err := fetchEagleItemInfo(itemID)
+	if err != nil {
+		return false, err
+	}
+	existingURL := info.existingURL()
+	newAnnotation, newURL, changed := computeEagleBarcodeUpdate(info.Annotation, existingURL, detections, cfg)
+	if !changed {
+		return false, nil
+	}
+	req := eagleUpdateRequest{ID: itemID}
+	if newAnnotation != info.Annotation {
+		req.Annotation = &newAnnotation
+	}
+	if existingURL == "" && newURL != "" {
+		req.URL = &newURL
+	}
+	if req.Annotation == nil && req.URL == nil {
+		return false, nil
+	}
+	if err := updateEagleItemMetadata(req); err != nil {
+		return false, err
+	}
+	return true, nil
 }

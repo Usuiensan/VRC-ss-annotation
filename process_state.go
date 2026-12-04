@@ -32,6 +32,7 @@ func processStateForRecord(record PhotoRecord) ProcessStateEntry {
 	entry.InstanceType = record.InstanceType
 	entry.PresentUsers = record.PresentUsers
 	entry.WorldFilledFromLog = record.WorldFilledFromLog
+	entry.Barcodes = record.Barcodes
 	return entry
 }
 
@@ -64,6 +65,19 @@ func processEagleExport(entry *ProcessStateEntry, record PhotoRecord) {
 	if result.Duplicate {
 		entry.EagleStatus = processingStatusDuplicate
 		appendLog("Eagle登録済みのためインポートを除外: " + record.SourcePath)
+		if result.ItemID != "" && len(record.Barcodes) > 0 {
+			barcodeCfg := defaultBarcodeScanConfig()
+			if appConfig != nil {
+				barcodeCfg = appConfig.BarcodeScan
+			}
+			updated, updateErr := appendBarcodesToExistingEagleItem(result.ItemID, record.Barcodes, barcodeCfg)
+			if updateErr != nil {
+				appendLog("既存Eagleアイテムへのバーコード追記失敗 (" + result.ItemID + "): " + updateErr.Error())
+				entry.Error = joinErrors(entry.Error, "eagle-update: "+updateErr.Error())
+			} else if updated {
+				appendLog("既存Eagleアイテムへバーコード結果を追記しました (" + result.ItemID + "): " + record.SourcePath)
+			}
+		}
 		return
 	}
 	entry.EagleStatus = processingStatusSuccess
