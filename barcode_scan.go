@@ -9,6 +9,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"time"
@@ -16,7 +17,30 @@ import (
 	"vrc-exif-tool/internal/zxingwasm"
 )
 
-const barcodeScanTimeout = 30 * time.Second
+var barcodeScanTimeout = 30 * time.Second
+
+var (
+	barcodeScanSemOnce sync.Once
+	barcodeScanSem     chan struct{}
+)
+
+func defaultBarcodeScanConcurrency() int {
+	n := runtime.NumCPU() / 2
+	if n < 2 {
+		return 2
+	}
+	if n > 4 {
+		return 4
+	}
+	return n
+}
+
+func getBarcodeScanSem() chan struct{} {
+	barcodeScanSemOnce.Do(func() {
+		barcodeScanSem = make(chan struct{}, defaultBarcodeScanConcurrency())
+	})
+	return barcodeScanSem
+}
 
 // BarcodeScanner decodes barcodes from an already-decoded image.
 type BarcodeScanner interface {
@@ -749,6 +773,12 @@ func populateRecordBarcodes(record *PhotoRecord, cfg BarcodeScanConfig, scanner 
 	if scanner == nil {
 		scanner = getBarcodeScanner()
 	}
+	// Acquire a worker slot before starting the per-image execution timeout so
+	// burst photo captures queued behind other scans never exhaust their timeout while waiting.
+	sem := getBarcodeScanSem()
+	sem <- struct{}{}
+	defer func() { <-sem }()
+
 	ctx, cancel := context.WithTimeout(context.Background(), barcodeScanTimeout)
 	defer cancel()
 

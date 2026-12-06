@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/shogo82148/qrcode"
 	"github.com/shogo82148/qrcode/rmqr"
@@ -281,4 +282,133 @@ func TestReaderDecodeQR_RMQR_EAN13(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func makeDenseStripe4K(w, h int) *image.Gray {
+	img := image.NewGray(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		off := y * img.Stride
+		bg := byte((y * 180) / h)
+		for x := 0; x < w; x++ {
+			v := bg
+			// Add localized high-contrast repeating textures (similar to rugs/bricks/zippers in 4K screenshots)
+			if x >= 400 && x < 1400 && y >= 1200 && y < 1900 {
+				if ((x/6)+(y/14))%2 == 0 {
+					v = 235
+				} else {
+					v = 25
+				}
+			} else if x >= 2200 && x < 3400 && y >= 300 && y < 900 {
+				if (x/8)%2 == 0 {
+					v = 220
+				} else {
+					v = 40
+				}
+			}
+			img.Pix[off+x] = v
+		}
+	}
+	return img
+}
+
+func TestReaderHighResPDF417AndConcurrentTimeoutIsolation(t *testing.T) {
+	reader := NewReader()
+	defer reader.Close()
+
+	defaultOpts := DecodeOptions{
+		TryHarder:          true,
+		TryRotate:          true,
+		TryInvert:          true,
+		TryDownscale:       true,
+		DownscaleThreshold: 500,
+		DownscaleFactor:    3,
+		MinLineCount:       3,
+		MaxSymbols:         16,
+	}
+
+	t.Run("HighResDensePatternDoesNotCorruptOrHang", func(t *testing.T) {
+		dense := makeDenseStripe4K(3840, 2160)
+		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		if _, err := reader.DecodeImage(ctx, dense, defaultOpts); err != nil {
+			t.Fatalf("DecodeImage(dense 4K) failed: %v", err)
+		}
+
+		// Subsequent QR scan on the same Reader must succeed cleanly.
+		qrImg, err := qrcode.Encode([]byte("https://example.com/after-4k"), qrcode.WithModuleSize(6), qrcode.WithQuietZone(4))
+		if err != nil {
+			t.Fatal(err)
+		}
+		canvas := image.NewRGBA(image.Rect(0, 0, 3840, 2160))
+		draw.Draw(canvas, canvas.Bounds(), &image.Uniform{color.White}, image.Point{}, draw.Src)
+		draw.Draw(canvas, image.Rect(1400, 700, 1400+qrImg.Bounds().Dx(), 700+qrImg.Bounds().Dy()), qrImg, qrImg.Bounds().Min, draw.Src)
+
+		ctx2, cancel2 := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel2()
+		res, err := reader.DecodeImage(ctx2, canvas, defaultOpts)
+		if err != nil {
+			t.Fatalf("DecodeImage(4K QR after dense) failed: %v", err)
+		}
+		if len(res) != 1 || res[0].Text != "https://example.com/after-4k" {
+			t.Fatalf("unexpected QR result after dense 4K: %+v", res)
+		}
+	})
+
+	t.Run("TimedOutCallDoesNotPoisonConcurrentQRCall", func(t *testing.T) {
+		dense := makeDenseStripe4K(3840, 2160)
+		qrImg, err := qrcode.Encode([]byte("https://example.com/concurrent-qr"), qrcode.WithModuleSize(6), qrcode.WithQuietZone(4))
+		if err != nil {
+			t.Fatal(err)
+		}
+		qrCanvas := image.NewRGBA(image.Rect(0, 0, 1920, 1080))
+		draw.Draw(qrCanvas, qrCanvas.Bounds(), &image.Uniform{color.White}, image.Point{}, draw.Src)
+		draw.Draw(qrCanvas, image.Rect(600, 300, 600+qrImg.Bounds().Dx(), 300+qrImg.Bounds().Dy()), qrImg, qrImg.Bounds().Min, draw.Src)
+
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			// Intentionally short timeout to trigger cancellation mid-scan.
+			shortCtx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
+			defer cancel()
+			_, _ = reader.DecodeImage(shortCtx, dense, defaultOpts)
+		}()
+
+		time.Sleep(10 * time.Millisecond)
+
+		qrCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancel()
+		res, qrErr := reader.DecodeImage(qrCtx, qrCanvas, defaultOpts)
+		wg.Wait()
+
+		if qrErr != nil {
+			t.Fatalf("concurrent QR decode failed while sibling timed out: %v", qrErr)
+		}
+		if len(res) != 1 || res[0].Text != "https://example.com/concurrent-qr" {
+			t.Fatalf("unexpected QR result: %+v", res)
+		}
+	})
+}
+
+func TestSplitHighResFormats(t *testing.T) {
+	cases := []struct {
+		raw       string
+		wantFull  string
+		wantDown  string
+		wantSplit bool
+	}{
+		{"", highResFullAllFormats, highResDownscaleFormats, true},
+		{"AllMatrix", highResFullMatrixFormats, highResDownscaleFormats, true},
+		{"QRCodeModel1,QRCodeModel2,RMQRCode", "QRCodeModel1,QRCodeModel2,RMQRCode", "", false},
+		{"AllLinear", "AllLinear", "", false},
+		{"PDF417", "", "PDF417", true},
+		{"DataMatrix,QRCodeModel2", "QRCodeModel2", "DataMatrix", true},
+	}
+	for _, tc := range cases {
+		full, down, split := splitHighResFormats(tc.raw)
+		if full != tc.wantFull || down != tc.wantDown || split != tc.wantSplit {
+			t.Errorf("splitHighResFormats(%q) = (%q, %q, %v); want (%q, %q, %v)",
+				tc.raw, full, down, split, tc.wantFull, tc.wantDown, tc.wantSplit)
+		}
+	}
 }

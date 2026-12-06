@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/shogo82148/qrcode"
 	"github.com/shogo82148/qrcode/rmqr"
@@ -835,4 +836,56 @@ func TestBarcodeScanIndividualSampleImages(t *testing.T) {
 			t.Fatalf("formatted comment = %q", got)
 		}
 	})
+}
+
+type slowMockScanner struct {
+	delay time.Duration
+	url   string
+}
+
+func (s *slowMockScanner) Scan(ctx context.Context, img image.Image, cfg BarcodeScanConfig) ([]BarcodeDetection, error) {
+	select {
+	case <-time.After(s.delay):
+		return []BarcodeDetection{{Format: "QR Code", Text: s.url}}, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+func TestPopulateRecordBarcodesQueueWaitDoesNotConsumeExecTimeout(t *testing.T) {
+	oldTimeout := barcodeScanTimeout
+	barcodeScanTimeout = 120 * time.Millisecond
+	t.Cleanup(func() { barcodeScanTimeout = oldTimeout })
+
+	scanner := &slowMockScanner{
+		delay: 60 * time.Millisecond,
+		url:   "https://example.com/burst-ok",
+	}
+	cfg := defaultBarcodeScanConfig()
+	img := image.NewGray(image.Rect(0, 0, 16, 16))
+
+	// Launch far more concurrent jobs than worker slots so later jobs wait > barcodeScanTimeout
+	// in the queue before executing. None of them may time out.
+	const totalJobs = 12
+	records := make([]PhotoRecord, totalJobs)
+	errs := make([]error, totalJobs)
+	var wg sync.WaitGroup
+	for i := 0; i < totalJobs; i++ {
+		records[i] = PhotoRecord{SourcePath: "burst.png", decodedImage: img}
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errs[idx] = populateRecordBarcodes(&records[idx], cfg, scanner)
+		}(i)
+	}
+	wg.Wait()
+
+	for i := 0; i < totalJobs; i++ {
+		if errs[i] != nil {
+			t.Fatalf("job %d failed (queue wait leaked into timeout): %v", i, errs[i])
+		}
+		if len(records[i].Barcodes) != 1 || records[i].Barcodes[0].Text != "https://example.com/burst-ok" {
+			t.Fatalf("job %d unexpected barcodes: %+v", i, records[i].Barcodes)
+		}
+	}
 }

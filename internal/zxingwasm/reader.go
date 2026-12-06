@@ -8,16 +8,33 @@ import (
 	"errors"
 	"fmt"
 	"image"
+	"runtime"
+	"strings"
 	"sync"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
 	"github.com/tetratelabs/wazero/experimental"
 	"github.com/tetratelabs/wazero/imports/wasi_snapshot_preview1"
+	xdraw "golang.org/x/image/draw"
 )
 
 //go:embed zxing_reader.wasm
 var embeddedWASM []byte
+
+// highResSafeMaxDim is the maximum dimension (width or height) at which
+// PDF417 and DataMatrix decoders in zxing_reader.wasm run reliably and quickly.
+// At 4K (3840x2160), zxing-cpp's PDF417 decoder overflows/corrupts WASM heap memory
+// and DataMatrix takes 12s+, whereas at <= 1920px both run cleanly without corruption.
+// QR/rMQR/MicroQR/Aztec/MaxiCode/1D barcodes continue to be scanned at full resolution
+// so small codes in 4K screenshots remain detectable.
+const highResSafeMaxDim = 1920
+
+const (
+	highResFullMatrixFormats = "QRCodeModel1,QRCodeModel2,RMQRCode,MicroQRCode,Aztec,MaxiCode"
+	highResFullAllFormats    = highResFullMatrixFormats + ",AllLinear"
+	highResDownscaleFormats  = "DataMatrix,PDF417,MicroPDF417"
+)
 
 // DecodeOptions controls barcode decoding behavior in zxing-cpp.
 type DecodeOptions struct {
@@ -48,17 +65,17 @@ type wasmDecodeResponse struct {
 	Results []BarcodeResult `json:"results,omitempty"`
 }
 
-// Reader wraps a wazero-hosted zxing-cpp WebAssembly module.
-// It is safe for concurrent use; calls are serialized internally.
+// Reader wraps a wazero-compiled zxing-cpp WebAssembly module.
+// Compilation is cached once per Reader, while each decode instantiates an isolated
+// module instance so memory growth, corruption, or context cancellation in one image
+// can never affect other concurrent or subsequent scans.
 type Reader struct {
-	mu       sync.Mutex
+	initMu   sync.Mutex
 	runtime  wazero.Runtime
 	compiled wazero.CompiledModule
-	module   api.Module
 
-	fnMalloc api.Function
-	fnFree   api.Function
-	fnRead   api.Function
+	semOnce sync.Once
+	sem     chan struct{}
 }
 
 // NewReader creates a lazily-initialized Reader backed by the embedded zxing-cpp WASM binary.
@@ -66,92 +83,101 @@ func NewReader() *Reader {
 	return &Reader{}
 }
 
-func (r *Reader) ensureInitializedLocked(ctx context.Context) error {
-	if r.module != nil && !r.module.IsClosed() {
-		return nil
+func defaultReaderConcurrency() int {
+	n := runtime.NumCPU() / 2
+	if n < 2 {
+		return 2
 	}
-	r.closeLocked()
+	if n > 4 {
+		return 4
+	}
+	return n
+}
+
+func (r *Reader) acquireSlot(ctx context.Context) error {
+	r.semOnce.Do(func() {
+		r.sem = make(chan struct{}, defaultReaderConcurrency())
+	})
+	select {
+	case r.sem <- struct{}{}:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+func (r *Reader) releaseSlot() {
+	<-r.sem
+}
+
+func (r *Reader) ensureCompiled() (wazero.Runtime, wazero.CompiledModule, error) {
+	r.initMu.Lock()
+	defer r.initMu.Unlock()
+
+	if r.runtime != nil && r.compiled != nil {
+		return r.runtime, r.compiled, nil
+	}
+	_ = r.closeLocked()
 
 	if len(embeddedWASM) == 0 {
-		return errors.New("embedded zxing_reader.wasm is empty")
+		return nil, nil, errors.New("embedded zxing_reader.wasm is empty")
 	}
 
+	// Always initialize the shared runtime and compiled module with a background context
+	// so that an individual caller's timeout or cancellation never tears down shared state.
+	bg := context.Background()
 	cfg := wazero.NewRuntimeConfig().
 		WithCoreFeatures(api.CoreFeaturesV2 | experimental.CoreFeaturesExceptionHandling).
 		WithCloseOnContextDone(true)
-	rt := wazero.NewRuntimeWithConfig(ctx, cfg)
+	rt := wazero.NewRuntimeWithConfig(bg, cfg)
 
-	if _, err := wasi_snapshot_preview1.Instantiate(ctx, rt); err != nil {
-		_ = rt.Close(context.Background())
-		return fmt.Errorf("wasi instantiate failed: %w", err)
+	if _, err := wasi_snapshot_preview1.Instantiate(bg, rt); err != nil {
+		_ = rt.Close(bg)
+		return nil, nil, fmt.Errorf("wasi instantiate failed: %w", err)
 	}
 
 	if _, err := rt.NewHostModuleBuilder("env").
 		NewFunctionBuilder().
 		WithFunc(func(uint32) {}).
 		Export("emscripten_notify_memory_growth").
-		Instantiate(ctx); err != nil {
-		_ = rt.Close(context.Background())
-		return fmt.Errorf("env host module instantiate failed: %w", err)
+		Instantiate(bg); err != nil {
+		_ = rt.Close(bg)
+		return nil, nil, fmt.Errorf("env host module instantiate failed: %w", err)
 	}
 
-	compiled, err := rt.CompileModule(ctx, embeddedWASM)
+	compiled, err := rt.CompileModule(bg, embeddedWASM)
 	if err != nil {
-		_ = rt.Close(context.Background())
-		return fmt.Errorf("wasm compile failed: %w", err)
-	}
-
-	mod, err := rt.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions())
-	if err != nil {
-		_ = compiled.Close(context.Background())
-		_ = rt.Close(context.Background())
-		return fmt.Errorf("wasm instantiate failed: %w", err)
-	}
-
-	fnMalloc := mod.ExportedFunction("zxing_malloc")
-	fnFree := mod.ExportedFunction("zxing_free")
-	fnRead := mod.ExportedFunction("zxing_read_barcodes_lum")
-	if fnMalloc == nil || fnFree == nil || fnRead == nil {
-		_ = mod.Close(context.Background())
-		_ = compiled.Close(context.Background())
-		_ = rt.Close(context.Background())
-		return errors.New("required exports missing from zxing_reader.wasm")
+		_ = rt.Close(bg)
+		return nil, nil, fmt.Errorf("wasm compile failed: %w", err)
 	}
 
 	r.runtime = rt
 	r.compiled = compiled
-	r.module = mod
-	r.fnMalloc = fnMalloc
-	r.fnFree = fnFree
-	r.fnRead = fnRead
-	return nil
+	return rt, compiled, nil
 }
 
 func (r *Reader) closeLocked() error {
 	var firstErr error
+	bg := context.Background()
 	if r.compiled != nil {
-		if err := r.compiled.Close(context.Background()); err != nil && firstErr == nil {
+		if err := r.compiled.Close(bg); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		r.compiled = nil
 	}
 	if r.runtime != nil {
-		if err := r.runtime.Close(context.Background()); err != nil && firstErr == nil {
+		if err := r.runtime.Close(bg); err != nil && firstErr == nil {
 			firstErr = err
 		}
 		r.runtime = nil
 	}
-	r.module = nil
-	r.fnMalloc = nil
-	r.fnFree = nil
-	r.fnRead = nil
 	return firstErr
 }
 
 // Close releases all WASM runtime resources. It is idempotent.
 func (r *Reader) Close() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	r.initMu.Lock()
+	defer r.initMu.Unlock()
 	return r.closeLocked()
 }
 
@@ -179,25 +205,108 @@ func (r *Reader) DecodeLuminance(ctx context.Context, lum []byte, width, height 
 	if len(lum) < expected {
 		return nil, fmt.Errorf("luminance buffer too short: got %d, want %d", len(lum), expected)
 	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
 
-	r.mu.Lock()
-	defer r.mu.Unlock()
+	if err := r.acquireSlot(ctx); err != nil {
+		return nil, err
+	}
+	defer r.releaseSlot()
 
-	if err := r.ensureInitializedLocked(ctx); err != nil {
+	rt, compiled, err := r.ensureCompiled()
+	if err != nil {
 		return nil, err
 	}
 
-	mem := r.module.Memory()
+	if width <= highResSafeMaxDim && height <= highResSafeMaxDim {
+		return decodeLuminanceOnce(ctx, rt, compiled, lum[:expected], width, height, opts)
+	}
+
+	fullFormats, downFormats, split := splitHighResFormats(opts.Formats)
+	if !split {
+		return decodeLuminanceOnce(ctx, rt, compiled, lum[:expected], width, height, opts)
+	}
+
+	var combined []BarcodeResult
+	if fullFormats != "" {
+		fullOpts := opts
+		fullOpts.Formats = fullFormats
+		res, err := decodeLuminanceOnce(ctx, rt, compiled, lum[:expected], width, height, fullOpts)
+		if err != nil {
+			return nil, err
+		}
+		combined = append(combined, res...)
+	}
+
+	if downFormats != "" {
+		if ctx.Err() != nil {
+			if len(combined) > 0 {
+				return mergeBarcodeResults(combined, opts.MaxSymbols), nil
+			}
+			return nil, ctx.Err()
+		}
+		dlum, dw, dh := downscaleLuminance(lum[:expected], width, height, highResSafeMaxDim)
+		downOpts := opts
+		downOpts.Formats = downFormats
+		res, err := decodeLuminanceOnce(ctx, rt, compiled, dlum, dw, dh, downOpts)
+		if err != nil {
+			// If full-resolution pass already succeeded (e.g. detected QR/rMQR),
+			// don't discard those results if the secondary downscaled pass hits a deadline.
+			if len(combined) > 0 {
+				return mergeBarcodeResults(combined, opts.MaxSymbols), nil
+			}
+			return nil, err
+		}
+		for i := range res {
+			for j := range res[i].Points {
+				res[i].Points[j][0] = res[i].Points[j][0] * width / dw
+				res[i].Points[j][1] = res[i].Points[j][1] * height / dh
+			}
+		}
+		combined = append(combined, res...)
+	}
+
+	return mergeBarcodeResults(combined, opts.MaxSymbols), nil
+}
+
+func decodeLuminanceOnce(
+	ctx context.Context,
+	rt wazero.Runtime,
+	compiled wazero.CompiledModule,
+	lum []byte,
+	width, height int,
+	opts DecodeOptions,
+) ([]BarcodeResult, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+
+	// Instantiate a fresh anonymous module per call (~1-3ms) so each scan has clean
+	// linear memory and independent lifecycle/cancellation.
+	mod, err := rt.InstantiateModule(ctx, compiled, wazero.NewModuleConfig().WithStartFunctions().WithName(""))
+	if err != nil {
+		return nil, fmt.Errorf("wasm instantiate failed: %w", err)
+	}
+	defer func() {
+		_ = mod.Close(context.Background())
+	}()
+
+	fnMalloc := mod.ExportedFunction("zxing_malloc")
+	fnFree := mod.ExportedFunction("zxing_free")
+	fnRead := mod.ExportedFunction("zxing_read_barcodes_lum")
+	if fnMalloc == nil || fnFree == nil || fnRead == nil {
+		return nil, errors.New("required exports missing from zxing_reader.wasm")
+	}
+
+	mem := mod.Memory()
 	if mem == nil {
 		return nil, errors.New("wasm module has no exported memory")
 	}
 
 	alloc := func(size uint64) (uint32, error) {
-		res, err := r.fnMalloc.Call(ctx, size)
+		res, err := fnMalloc.Call(ctx, size)
 		if err != nil {
-			if ctx.Err() != nil {
-				r.closeLocked()
-			}
 			return 0, fmt.Errorf("wasm malloc(%d) failed: %w", size, err)
 		}
 		ptr := uint32(res[0])
@@ -206,18 +315,12 @@ func (r *Reader) DecodeLuminance(ctx context.Context, lum []byte, width, height 
 		}
 		return ptr, nil
 	}
-	free := func(ptr uint32) {
-		if ptr != 0 && r.module != nil && !r.module.IsClosed() {
-			_, _ = r.fnFree.Call(context.Background(), uint64(ptr))
-		}
-	}
 
+	expected := width * height
 	pixelPtr, err := alloc(uint64(expected))
 	if err != nil {
 		return nil, err
 	}
-	defer free(pixelPtr)
-
 	if !mem.Write(pixelPtr, lum[:expected]) {
 		return nil, errors.New("failed to write pixels into wasm memory")
 	}
@@ -229,7 +332,6 @@ func (r *Reader) DecodeLuminance(ctx context.Context, lum []byte, width, height 
 		if err != nil {
 			return nil, err
 		}
-		defer free(formatsPtr)
 		if !mem.Write(formatsPtr, fBytes) {
 			return nil, errors.New("failed to write formats string into wasm memory")
 		}
@@ -239,9 +341,8 @@ func (r *Reader) DecodeLuminance(ctx context.Context, lum []byte, width, height 
 	if err != nil {
 		return nil, err
 	}
-	defer free(outLenPtr)
 
-	res, err := r.fnRead.Call(
+	res, err := fnRead.Call(
 		ctx,
 		uint64(pixelPtr),
 		uint64(width),
@@ -258,9 +359,6 @@ func (r *Reader) DecodeLuminance(ctx context.Context, lum []byte, width, height 
 		uint64(outLenPtr),
 	)
 	if err != nil {
-		if ctx.Err() != nil {
-			r.closeLocked()
-		}
 		return nil, fmt.Errorf("wasm zxing_read_barcodes_lum failed: %w", err)
 	}
 
@@ -268,7 +366,6 @@ func (r *Reader) DecodeLuminance(ctx context.Context, lum []byte, width, height 
 	if resPtr == 0 {
 		return nil, errors.New("wasm zxing_read_barcodes_lum returned null")
 	}
-	defer free(resPtr)
 
 	lenBytes, ok := mem.Read(outLenPtr, 4)
 	if !ok {
@@ -291,6 +388,126 @@ func (r *Reader) DecodeLuminance(ctx context.Context, lum []byte, width, height 
 		return []BarcodeResult{}, nil
 	}
 	return decoded.Results, nil
+}
+
+func normalizeFormatKey(raw string) string {
+	var b strings.Builder
+	for _, r := range strings.ToLower(strings.TrimSpace(raw)) {
+		switch r {
+		case ' ', '-', '_', '/':
+			continue
+		default:
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// splitHighResFormats partitions a ZXing formats string into formats safe/fast at full
+// 4K resolution and formats (PDF417, MicroPDF417, DataMatrix) that should run on a
+// downscaled image to avoid WASM heap corruption and extreme slowdown.
+func splitHighResFormats(raw string) (fullFormats, downFormats string, split bool) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return highResFullAllFormats, highResDownscaleFormats, true
+	}
+
+	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
+		return r == ',' || r == '|'
+	})
+	var fullList []string
+	var downList []string
+	seenFull := make(map[string]struct{})
+	seenDown := make(map[string]struct{})
+	addFull := func(tok string) {
+		k := normalizeFormatKey(tok)
+		if _, ok := seenFull[k]; !ok {
+			seenFull[k] = struct{}{}
+			fullList = append(fullList, tok)
+		}
+	}
+	addDown := func(tok string) {
+		k := normalizeFormatKey(tok)
+		if _, ok := seenDown[k]; !ok {
+			seenDown[k] = struct{}{}
+			downList = append(downList, tok)
+		}
+	}
+
+	for _, part := range parts {
+		tok := strings.TrimSpace(part)
+		if tok == "" {
+			continue
+		}
+		switch normalizeFormatKey(tok) {
+		case "all", "any", "allreadable":
+			return highResFullAllFormats, highResDownscaleFormats, true
+		case "allmatrix", "matrix", "matrixcodes", "2d":
+			for _, f := range strings.Split(highResFullMatrixFormats, ",") {
+				addFull(f)
+			}
+			for _, d := range strings.Split(highResDownscaleFormats, ",") {
+				addDown(d)
+			}
+		case "datamatrix", "pdf417", "micropdf417", "compactpdf417":
+			addDown(tok)
+		default:
+			addFull(tok)
+		}
+	}
+
+	if len(downList) == 0 {
+		return trimmed, "", false
+	}
+	return strings.Join(fullList, ","), strings.Join(downList, ","), true
+}
+
+func downscaleLuminance(lum []byte, w, h, maxDim int) ([]byte, int, int) {
+	if w <= maxDim && h <= maxDim {
+		return lum, w, h
+	}
+	var nw, nh int
+	if w >= h {
+		nw = maxDim
+		nh = h * maxDim / w
+	} else {
+		nh = maxDim
+		nw = w * maxDim / h
+	}
+	if nw < 1 {
+		nw = 1
+	}
+	if nh < 1 {
+		nh = 1
+	}
+	src := &image.Gray{Pix: lum, Stride: w, Rect: image.Rect(0, 0, w, h)}
+	dst := image.NewGray(image.Rect(0, 0, nw, nh))
+	xdraw.BiLinear.Scale(dst, dst.Bounds(), src, src.Bounds(), xdraw.Src, nil)
+	return dst.Pix, nw, nh
+}
+
+func mergeBarcodeResults(results []BarcodeResult, maxSymbols int) []BarcodeResult {
+	if len(results) == 0 {
+		return []BarcodeResult{}
+	}
+	type key struct {
+		format string
+		text   string
+	}
+	seen := make(map[key]struct{}, len(results))
+	out := make([]BarcodeResult, 0, len(results))
+	for _, r := range results {
+		k := key{format: normalizeFormatKey(r.Format), text: r.Text}
+		if _, exists := seen[k]; exists {
+			continue
+		}
+		seen[k] = struct{}{}
+		out = append(out, r)
+		if maxSymbols > 0 && len(out) >= maxSymbols {
+			break
+		}
+	}
+	return out
 }
 
 func boolToU64(v bool) uint64 {
