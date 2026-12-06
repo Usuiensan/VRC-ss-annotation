@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/tetratelabs/wazero"
 	"github.com/tetratelabs/wazero/api"
@@ -22,18 +23,26 @@ import (
 //go:embed zxing_reader.wasm
 var embeddedWASM []byte
 
-// highResSafeMaxDim is the maximum dimension (width or height) at which
-// PDF417 and DataMatrix decoders in zxing_reader.wasm run reliably and quickly.
-// At 4K (3840x2160), zxing-cpp's PDF417 decoder overflows/corrupts WASM heap memory
-// and DataMatrix takes 12s+, whereas at <= 1920px both run cleanly without corruption.
-// QR/rMQR/MicroQR/Aztec/MaxiCode/1D barcodes continue to be scanned at full resolution
-// so small codes in 4K screenshots remain detectable.
-const highResSafeMaxDim = 1920
+// highResDownscaleMaxDim is the max dimension used for PDF417/MicroPDF417/DataMatrix
+// in zxing_reader.wasm. At 4K and even 1920px on some dense screenshots, zxing-cpp's
+// PDF417 decoder corrupts WASM heap memory (zeroing response JSON bytes) and DataMatrix
+// takes 12s+. At <= 1280px both complete cleanly in ~0.2-1.8s.
+const highResDownscaleMaxDim = 1280
+
+// Per-pass timeout caps for secondary passes when combined with primary formats.
+// zxing-cpp's rMQR / MicroQR decoders can stall (>30s) or trap on high-contrast
+// dense text / comic panels that also contain standard QR codes; isolating them
+// into a bounded secondary pass ensures standard QR/1D results are never lost.
+const (
+	secondaryRMQRPassTimeout      = 6 * time.Second
+	secondaryDownscalePassTimeout = 8 * time.Second
+)
 
 const (
-	highResFullMatrixFormats = "QRCodeModel1,QRCodeModel2,RMQRCode,MicroQRCode,Aztec,MaxiCode"
-	highResFullAllFormats    = highResFullMatrixFormats + ",AllLinear"
-	highResDownscaleFormats  = "DataMatrix,PDF417,MicroPDF417"
+	primaryMatrixFormats  = "QRCodeModel1,QRCodeModel2,Aztec,MaxiCode"
+	primaryAllFormats     = primaryMatrixFormats + ",AllLinear"
+	secondaryRMQRFormats  = "RMQRCode,MicroQRCode"
+	secondaryHeavyFormats = "DataMatrix,PDF417,MicroPDF417"
 )
 
 // DecodeOptions controls barcode decoding behavior in zxing-cpp.
@@ -219,55 +228,105 @@ func (r *Reader) DecodeLuminance(ctx context.Context, lum []byte, width, height 
 		return nil, err
 	}
 
-	if width <= highResSafeMaxDim && height <= highResSafeMaxDim {
-		return decodeLuminanceOnce(ctx, rt, compiled, lum[:expected], width, height, opts)
+	plan := partitionDecodeFormats(opts.Formats)
+	activePasses := 0
+	if plan.primary != "" {
+		activePasses++
+	}
+	if plan.rmqr != "" {
+		activePasses++
+	}
+	if plan.heavy != "" {
+		activePasses++
 	}
 
-	fullFormats, downFormats, split := splitHighResFormats(opts.Formats)
-	if !split {
+	if activePasses <= 1 {
+		if plan.heavy != "" && (width > highResDownscaleMaxDim || height > highResDownscaleMaxDim) {
+			return runDownscaledPass(ctx, rt, compiled, lum[:expected], width, height, highResDownscaleMaxDim, opts)
+		}
 		return decodeLuminanceOnce(ctx, rt, compiled, lum[:expected], width, height, opts)
 	}
 
 	var combined []BarcodeResult
-	if fullFormats != "" {
-		fullOpts := opts
-		fullOpts.Formats = fullFormats
-		res, err := decodeLuminanceOnce(ctx, rt, compiled, lum[:expected], width, height, fullOpts)
+	primarySucceeded := false
+
+	// Pass 1: Primary fast & reliable formats (QR Code, Aztec, MaxiCode, 1D) at full resolution.
+	if plan.primary != "" {
+		pOpts := opts
+		pOpts.Formats = plan.primary
+		res, err := decodeLuminanceOnce(ctx, rt, compiled, lum[:expected], width, height, pOpts)
 		if err != nil {
 			return nil, err
 		}
+		primarySucceeded = true
 		combined = append(combined, res...)
 	}
 
-	if downFormats != "" {
-		if ctx.Err() != nil {
-			if len(combined) > 0 {
-				return mergeBarcodeResults(combined, opts.MaxSymbols), nil
-			}
-			return nil, ctx.Err()
-		}
-		dlum, dw, dh := downscaleLuminance(lum[:expected], width, height, highResSafeMaxDim)
-		downOpts := opts
-		downOpts.Formats = downFormats
-		res, err := decodeLuminanceOnce(ctx, rt, compiled, dlum, dw, dh, downOpts)
+	// Pass 2: rMQR / MicroQR in an isolated module with a bounded timeout so dense text
+	// or standard QR images that stall zxing-cpp's rMQR finder never discard Pass 1 results.
+	if plan.rmqr != "" && ctx.Err() == nil {
+		rCtx, cancel := context.WithTimeout(ctx, secondaryRMQRPassTimeout)
+		rOpts := opts
+		rOpts.Formats = plan.rmqr
+		res, err := decodeLuminanceOnce(rCtx, rt, compiled, lum[:expected], width, height, rOpts)
+		cancel()
 		if err != nil {
-			// If full-resolution pass already succeeded (e.g. detected QR/rMQR),
-			// don't discard those results if the secondary downscaled pass hits a deadline.
-			if len(combined) > 0 {
-				return mergeBarcodeResults(combined, opts.MaxSymbols), nil
+			if !primarySucceeded && plan.heavy == "" {
+				return nil, err
 			}
-			return nil, err
+		} else {
+			combined = append(combined, res...)
 		}
-		for i := range res {
-			for j := range res[i].Points {
-				res[i].Points[j][0] = res[i].Points[j][0] * width / dw
-				res[i].Points[j][1] = res[i].Points[j][1] * height / dh
+	}
+
+	// Pass 3: DataMatrix / PDF417 / MicroPDF417 at <= 1280px in an isolated module so
+	// high-res WASM heap corruption and extreme DataMatrix latency cannot break scanning.
+	if plan.heavy != "" && ctx.Err() == nil {
+		hCtx, cancel := context.WithTimeout(ctx, secondaryDownscalePassTimeout)
+		hOpts := opts
+		hOpts.Formats = plan.heavy
+		var (
+			res []BarcodeResult
+			err error
+		)
+		if width > highResDownscaleMaxDim || height > highResDownscaleMaxDim {
+			res, err = runDownscaledPass(hCtx, rt, compiled, lum[:expected], width, height, highResDownscaleMaxDim, hOpts)
+		} else {
+			res, err = decodeLuminanceOnce(hCtx, rt, compiled, lum[:expected], width, height, hOpts)
+		}
+		cancel()
+		if err != nil {
+			if !primarySucceeded && len(combined) == 0 {
+				return nil, err
 			}
+		} else {
+			combined = append(combined, res...)
 		}
-		combined = append(combined, res...)
 	}
 
 	return mergeBarcodeResults(combined, opts.MaxSymbols), nil
+}
+
+func runDownscaledPass(
+	ctx context.Context,
+	rt wazero.Runtime,
+	compiled wazero.CompiledModule,
+	lum []byte,
+	width, height, maxDim int,
+	opts DecodeOptions,
+) ([]BarcodeResult, error) {
+	dlum, dw, dh := downscaleLuminance(lum, width, height, maxDim)
+	res, err := decodeLuminanceOnce(ctx, rt, compiled, dlum, dw, dh, opts)
+	if err != nil {
+		return nil, err
+	}
+	for i := range res {
+		for j := range res[i].Points {
+			res[i].Points[j][0] = res[i].Points[j][0] * width / dw
+			res[i].Points[j][1] = res[i].Points[j][1] * height / dh
+		}
+	}
+	return res, nil
 }
 
 func decodeLuminanceOnce(
@@ -403,34 +462,35 @@ func normalizeFormatKey(raw string) string {
 	return b.String()
 }
 
-// splitHighResFormats partitions a ZXing formats string into formats safe/fast at full
-// 4K resolution and formats (PDF417, MicroPDF417, DataMatrix) that should run on a
-// downscaled image to avoid WASM heap corruption and extreme slowdown.
-func splitHighResFormats(raw string) (fullFormats, downFormats string, split bool) {
+type decodeFormatPlan struct {
+	primary string // Fast & reliable at full resolution: QR, Aztec, MaxiCode, 1D
+	rmqr    string // Isolated bounded pass: rMQR, MicroQR
+	heavy   string // Isolated <=1280px pass: DataMatrix, PDF417, MicroPDF417
+}
+
+func partitionDecodeFormats(raw string) decodeFormatPlan {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" {
-		return highResFullAllFormats, highResDownscaleFormats, true
+		return decodeFormatPlan{
+			primary: primaryAllFormats,
+			rmqr:    secondaryRMQRFormats,
+			heavy:   secondaryHeavyFormats,
+		}
 	}
 
 	parts := strings.FieldsFunc(trimmed, func(r rune) bool {
 		return r == ',' || r == '|'
 	})
-	var fullList []string
-	var downList []string
-	seenFull := make(map[string]struct{})
-	seenDown := make(map[string]struct{})
-	addFull := func(tok string) {
+	var primaryList, rmqrList, heavyList []string
+	seenPrimary := make(map[string]struct{})
+	seenRMQR := make(map[string]struct{})
+	seenHeavy := make(map[string]struct{})
+
+	addUnique := func(dst *[]string, seen map[string]struct{}, tok string) {
 		k := normalizeFormatKey(tok)
-		if _, ok := seenFull[k]; !ok {
-			seenFull[k] = struct{}{}
-			fullList = append(fullList, tok)
-		}
-	}
-	addDown := func(tok string) {
-		k := normalizeFormatKey(tok)
-		if _, ok := seenDown[k]; !ok {
-			seenDown[k] = struct{}{}
-			downList = append(downList, tok)
+		if _, ok := seen[k]; !ok {
+			seen[k] = struct{}{}
+			*dst = append(*dst, tok)
 		}
 	}
 
@@ -441,25 +501,35 @@ func splitHighResFormats(raw string) (fullFormats, downFormats string, split boo
 		}
 		switch normalizeFormatKey(tok) {
 		case "all", "any", "allreadable":
-			return highResFullAllFormats, highResDownscaleFormats, true
+			return decodeFormatPlan{
+				primary: primaryAllFormats,
+				rmqr:    secondaryRMQRFormats,
+				heavy:   secondaryHeavyFormats,
+			}
 		case "allmatrix", "matrix", "matrixcodes", "2d":
-			for _, f := range strings.Split(highResFullMatrixFormats, ",") {
-				addFull(f)
+			for _, f := range strings.Split(primaryMatrixFormats, ",") {
+				addUnique(&primaryList, seenPrimary, f)
 			}
-			for _, d := range strings.Split(highResDownscaleFormats, ",") {
-				addDown(d)
+			for _, f := range strings.Split(secondaryRMQRFormats, ",") {
+				addUnique(&rmqrList, seenRMQR, f)
 			}
+			for _, f := range strings.Split(secondaryHeavyFormats, ",") {
+				addUnique(&heavyList, seenHeavy, f)
+			}
+		case "rmqr", "rmqrcode", "microqr", "microqrcode":
+			addUnique(&rmqrList, seenRMQR, tok)
 		case "datamatrix", "pdf417", "micropdf417", "compactpdf417":
-			addDown(tok)
+			addUnique(&heavyList, seenHeavy, tok)
 		default:
-			addFull(tok)
+			addUnique(&primaryList, seenPrimary, tok)
 		}
 	}
 
-	if len(downList) == 0 {
-		return trimmed, "", false
+	return decodeFormatPlan{
+		primary: strings.Join(primaryList, ","),
+		rmqr:    strings.Join(rmqrList, ","),
+		heavy:   strings.Join(heavyList, ","),
 	}
-	return strings.Join(fullList, ","), strings.Join(downList, ","), true
 }
 
 func downscaleLuminance(lum []byte, w, h, maxDim int) ([]byte, int, int) {

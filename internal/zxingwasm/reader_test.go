@@ -390,25 +390,22 @@ func TestReaderHighResPDF417AndConcurrentTimeoutIsolation(t *testing.T) {
 	})
 }
 
-func TestSplitHighResFormats(t *testing.T) {
+func TestPartitionDecodeFormats(t *testing.T) {
 	cases := []struct {
-		raw       string
-		wantFull  string
-		wantDown  string
-		wantSplit bool
+		raw  string
+		want decodeFormatPlan
 	}{
-		{"", highResFullAllFormats, highResDownscaleFormats, true},
-		{"AllMatrix", highResFullMatrixFormats, highResDownscaleFormats, true},
-		{"QRCodeModel1,QRCodeModel2,RMQRCode", "QRCodeModel1,QRCodeModel2,RMQRCode", "", false},
-		{"AllLinear", "AllLinear", "", false},
-		{"PDF417", "", "PDF417", true},
-		{"DataMatrix,QRCodeModel2", "QRCodeModel2", "DataMatrix", true},
+		{"", decodeFormatPlan{primary: primaryAllFormats, rmqr: secondaryRMQRFormats, heavy: secondaryHeavyFormats}},
+		{"AllMatrix", decodeFormatPlan{primary: primaryMatrixFormats, rmqr: secondaryRMQRFormats, heavy: secondaryHeavyFormats}},
+		{"QRCodeModel1,QRCodeModel2,RMQRCode", decodeFormatPlan{primary: "QRCodeModel1,QRCodeModel2", rmqr: "RMQRCode"}},
+		{"AllLinear", decodeFormatPlan{primary: "AllLinear"}},
+		{"PDF417", decodeFormatPlan{heavy: "PDF417"}},
+		{"DataMatrix,QRCodeModel2", decodeFormatPlan{primary: "QRCodeModel2", heavy: "DataMatrix"}},
 	}
 	for _, tc := range cases {
-		full, down, split := splitHighResFormats(tc.raw)
-		if full != tc.wantFull || down != tc.wantDown || split != tc.wantSplit {
-			t.Errorf("splitHighResFormats(%q) = (%q, %q, %v); want (%q, %q, %v)",
-				tc.raw, full, down, split, tc.wantFull, tc.wantDown, tc.wantSplit)
+		got := partitionDecodeFormats(tc.raw)
+		if got != tc.want {
+			t.Errorf("partitionDecodeFormats(%q) = %+v; want %+v", tc.raw, got, tc.want)
 		}
 	}
 }
