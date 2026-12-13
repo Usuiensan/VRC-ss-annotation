@@ -13,12 +13,17 @@ import (
 )
 
 type fakeEagle struct {
-	mu       sync.Mutex
-	library  string
-	items    []eagleListItem
-	addCalls int
-	broken   bool
-	server   *httptest.Server
+	mu           sync.Mutex
+	library      string
+	items        []eagleListItem
+	addCalls     int
+	broken       bool
+	maxPageSize  int
+	enableV1List bool
+	v1Calls      int
+	v2Calls      int
+	onV2Get      func(fake *fakeEagle, offset, limit int) (items []eagleListItem, total int, handled bool)
+	server       *httptest.Server
 }
 
 func newFakeEagle(t *testing.T) *fakeEagle {
@@ -67,10 +72,20 @@ func (fake *fakeEagle) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "fields parameter unsupported", http.StatusInternalServerError)
 			return
 		}
+		fake.v2Calls++
 		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
 		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
 		if limit <= 0 {
 			limit = 50
+		}
+		if fake.maxPageSize > 0 && limit > fake.maxPageSize {
+			limit = fake.maxPageSize
+		}
+		if fake.onV2Get != nil {
+			if page, total, handled := fake.onV2Get(fake, offset, limit); handled {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"data": page, "total": total}})
+				return
+			}
 		}
 		end := offset + limit
 		if end > len(fake.items) {
@@ -83,6 +98,28 @@ func (fake *fakeEagle) serveHTTP(w http.ResponseWriter, r *http.Request) {
 			page = []eagleListItem{}
 		}
 		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": map[string]any{"data": page, "total": len(fake.items)}})
+	case "/api/item/list":
+		if !fake.enableV1List {
+			http.NotFound(w, r)
+			return
+		}
+		fake.v1Calls++
+		offset, _ := strconv.Atoi(r.URL.Query().Get("offset"))
+		limit, _ := strconv.Atoi(r.URL.Query().Get("limit"))
+		if limit <= 0 {
+			limit = 200
+		}
+		end := offset + limit
+		if end > len(fake.items) {
+			end = len(fake.items)
+		}
+		var page []eagleListItem
+		if offset < len(fake.items) {
+			page = append(page, fake.items[offset:end]...)
+		} else {
+			page = []eagleListItem{}
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"status": "success", "data": page})
 	case "/api/v2/item/add":
 		var request eagleAddRequest
 		if err := json.NewDecoder(r.Body).Decode(&request); err != nil {
@@ -122,6 +159,7 @@ func newTestIndex(t *testing.T, fake *fakeEagle) *eagleHashIndex {
 	t.Cleanup(func() { _ = idx.db.Close() })
 	appConfig = getDefaultConfig()
 	appConfig.Eagle.BaseURL = fake.server.URL
+	idx.listRetryDelay = 0
 	return idx
 }
 
@@ -217,5 +255,113 @@ func TestEagleHashIndexFailsClosedWhenRefreshFails(t *testing.T) {
 	}
 	if fake.addCalls != 0 {
 		t.Fatal("Eagle add must never happen without a trusted index")
+	}
+}
+
+func TestEagleHashIndexRetriesOnPaginationDrift(t *testing.T) {
+	fake := newFakeEagle(t)
+	fake.addOriginal(t, "ITEM1", "one.png", []byte("img1"))
+	fake.addOriginal(t, "ITEM2", "two.png", []byte("img2"))
+	fake.addOriginal(t, "ITEM3", "three.png", []byte("img3"))
+	fake.maxPageSize = 2
+
+	// Simulate an item inserted at the front between page 0 and page 1 on the
+	// first attempt, which pushes ITEM2 onto page 1 (duplicate) and leaves the
+	// newly inserted item unseen until the retry.
+	inserted := false
+	fake.onV2Get = func(f *fakeEagle, offset, limit int) ([]eagleListItem, int, bool) {
+		if offset == 2 && !inserted {
+			inserted = true
+			itemDir := filepath.Join(f.library, "images", "ITEM0.info")
+			if err := os.MkdirAll(itemDir, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(itemDir, "zero.png"), []byte("img0"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			f.items = append([]eagleListItem{{ID: "ITEM0", Name: "zero", Ext: "png"}}, f.items...)
+		}
+		return nil, 0, false
+	}
+
+	idx := newTestIndex(t, fake)
+	copyPath := writeTestImage(t, "dup.png", []byte("img0"))
+	result, err := idx.Import(PhotoRecord{SourcePath: copyPath, SourceType: SourceTypePhoto})
+	if err != nil {
+		t.Fatalf("expected retry to recover from pagination drift, got error: %v", err)
+	}
+	if !result.Duplicate || result.ItemID != "ITEM0" || fake.addCalls != 0 {
+		t.Fatalf("expected newly inserted item to be detected as duplicate after retry: %+v, adds=%d", result, fake.addCalls)
+	}
+}
+
+func TestEagleHashIndexFallsBackToV1WhenV2PaginationStaysUnstable(t *testing.T) {
+	fake := newFakeEagle(t)
+	fake.addOriginal(t, "ITEM1", "one.png", []byte("img1"))
+	fake.addOriginal(t, "ITEM2", "two.png", []byte("img2"))
+	fake.addOriginal(t, "ITEM3", "three.png", []byte("img3"))
+	fake.maxPageSize = 2
+	fake.enableV1List = true
+
+	// Always return a duplicate across the page boundary on v2 so all retries drift.
+	fake.onV2Get = func(f *fakeEagle, offset, limit int) ([]eagleListItem, int, bool) {
+		if limit == 1 {
+			return f.items[:1], len(f.items), true
+		}
+		if offset == 0 {
+			return []eagleListItem{f.items[0], f.items[1]}, len(f.items), true
+		}
+		return []eagleListItem{f.items[1]}, len(f.items), true
+	}
+
+	idx := newTestIndex(t, fake)
+	copyPath := writeTestImage(t, "dup3.png", []byte("img3"))
+	result, err := idx.Import(PhotoRecord{SourcePath: copyPath, SourceType: SourceTypePhoto})
+	if err != nil {
+		t.Fatalf("expected v1 fallback to succeed, got error: %v", err)
+	}
+	if fake.v1Calls == 0 {
+		t.Fatal("expected v1 /api/item/list fallback to be called")
+	}
+	if !result.Duplicate || result.ItemID != "ITEM3" || fake.addCalls != 0 {
+		t.Fatalf("expected ITEM3 duplicate detected via v1 fallback: %+v, adds=%d", result, fake.addCalls)
+	}
+}
+
+func TestEagleHashIndexFailsClosedWhenDriftPersistsWithoutV1Fallback(t *testing.T) {
+	fake := newFakeEagle(t)
+	fake.addOriginal(t, "ITEM1", "one.png", []byte("img1"))
+	fake.addOriginal(t, "ITEM2", "two.png", []byte("img2"))
+	fake.addOriginal(t, "ITEM3", "three.png", []byte("img3"))
+	fake.maxPageSize = 2
+	fake.enableV1List = false
+
+	fake.onV2Get = func(f *fakeEagle, offset, limit int) ([]eagleListItem, int, bool) {
+		if offset == 0 {
+			return []eagleListItem{f.items[0], f.items[1]}, len(f.items), true
+		}
+		return []eagleListItem{f.items[1]}, len(f.items), true
+	}
+
+	idx := newTestIndex(t, fake)
+	path := writeTestImage(t, "new.png", []byte("brand new"))
+	if _, err := idx.Import(PhotoRecord{SourcePath: path, SourceType: SourceTypePhoto}); err == nil {
+		t.Fatal("expected error when v2 pagination keeps drifting and v1 fallback is unavailable")
+	}
+	if fake.addCalls != 0 {
+		t.Fatal("Eagle add must never happen when item listing is incomplete")
+	}
+}
+
+func TestEagleHashIndexFailsClosedOnEmptyItemID(t *testing.T) {
+	fake := newFakeEagle(t)
+	fake.items = append(fake.items, eagleListItem{ID: "", Name: "broken", Ext: "png"})
+	idx := newTestIndex(t, fake)
+	path := writeTestImage(t, "new.png", []byte("brand new"))
+	if _, err := idx.Import(PhotoRecord{SourcePath: path, SourceType: SourceTypePhoto}); err == nil {
+		t.Fatal("expected error on empty item ID")
+	}
+	if fake.addCalls != 0 {
+		t.Fatal("Eagle add must never happen on empty item ID")
 	}
 }

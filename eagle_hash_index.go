@@ -20,7 +20,14 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const eagleIndexSyncInterval = 60 * time.Second
+const (
+	eagleIndexSyncInterval = 60 * time.Second
+	eagleListPageLimit     = 1000
+	eagleListMaxAttempts   = 3
+	eagleListRetryDelay    = 250 * time.Millisecond
+)
+
+var errEagleListPaginationDrift = errors.New("Eagleアイテム一覧のページング中に重複または件数変動が発生しました")
 
 type eagleIndexedItem struct {
 	ID       string
@@ -47,12 +54,13 @@ type eagleImportResult struct {
 // eagleHashIndex serializes imports and index synchronization. In particular,
 // two newly-created copies of the same image cannot both pass the hash check.
 type eagleHashIndex struct {
-	mu          sync.Mutex
-	db          *sql.DB
-	client      *http.Client
-	baseURL     string
-	libraryPath string
-	lastSync    time.Time
+	mu             sync.Mutex
+	db             *sql.DB
+	client         *http.Client
+	baseURL        string
+	libraryPath    string
+	lastSync       time.Time
+	listRetryDelay time.Duration
 }
 
 var eagleIndexSingleton struct {
@@ -100,7 +108,12 @@ func openEagleHashIndex(path, baseURL string) (*eagleHashIndex, error) {
 			return nil, fmt.Errorf("Eagleハッシュ索引の初期化: %w", err)
 		}
 	}
-	return &eagleHashIndex{db: db, client: &http.Client{Timeout: 15 * time.Second}, baseURL: strings.TrimRight(baseURL, "/")}, nil
+	return &eagleHashIndex{
+		db:             db,
+		client:         &http.Client{Timeout: 30 * time.Second},
+		baseURL:        strings.TrimRight(baseURL, "/"),
+		listRetryDelay: eagleListRetryDelay,
+	}, nil
 }
 
 func getEagleHashIndex() (*eagleHashIndex, error) {
@@ -175,12 +188,41 @@ func (idx *eagleHashIndex) currentLibrary() (string, error) {
 }
 
 func (idx *eagleHashIndex) listItems() ([]eagleListItem, error) {
-	const limit = 1000
+	var lastErr error
+	var lastTotal int
+	for attempt := 0; attempt < eagleListMaxAttempts; attempt++ {
+		if attempt > 0 && idx.listRetryDelay > 0 {
+			time.Sleep(idx.listRetryDelay * time.Duration(attempt))
+		}
+		items, total, err := idx.listItemsV2Once()
+		if err == nil {
+			return items, nil
+		}
+		lastErr = err
+		if total > lastTotal {
+			lastTotal = total
+		}
+		if !errors.Is(err, errEagleListPaginationDrift) {
+			return nil, err
+		}
+	}
+	// If v2 offset pagination keeps drifting (for example due to unstable
+	// tie-breaking across page boundaries or concurrent library updates),
+	// fall back to a single-shot v1 list request that avoids page boundaries.
+	if items, err := idx.listItemsV1(lastTotal); err == nil {
+		return items, nil
+	}
+	return nil, lastErr
+}
+
+func (idx *eagleHashIndex) listItemsV2Once() ([]eagleListItem, int, error) {
 	var items []eagleListItem
 	seen := make(map[string]bool)
+	var duplicateID string
+	var finalTotal int
 	for offset := 0; ; {
 		values := url.Values{}
-		values.Set("limit", fmt.Sprint(limit))
+		values.Set("limit", fmt.Sprint(eagleListPageLimit))
 		values.Set("offset", fmt.Sprint(offset))
 		// Do not send "fields": on the user's Eagle build, any fields
 		// parameter (even a single valid field such as "id") makes
@@ -193,23 +235,76 @@ func (idx *eagleHashIndex) listItems() ([]eagleListItem, error) {
 			Total int             `json:"total"`
 		}
 		if err := idx.getJSON("/api/v2/item/get?"+values.Encode(), &page); err != nil {
-			return nil, err
+			return nil, finalTotal, err
 		}
+		finalTotal = page.Total
 		if page.Total > 0 && len(page.Items) == 0 && offset < page.Total {
-			return nil, errors.New("Eagleアイテム一覧の途中で空のページが返されました")
+			return nil, finalTotal, errors.New("Eagleアイテム一覧の途中で空のページが返されました")
 		}
 		for _, item := range page.Items {
-			if item.ID == "" || seen[item.ID] {
-				return nil, fmt.Errorf("EagleアイテムIDの欠落または重複: %q", item.ID)
+			if item.ID == "" {
+				return nil, finalTotal, fmt.Errorf("EagleアイテムIDの欠落または重複: %q", item.ID)
+			}
+			if seen[item.ID] {
+				if duplicateID == "" {
+					duplicateID = item.ID
+				}
+				continue
 			}
 			seen[item.ID] = true
 			items = append(items, item)
 		}
 		if offset+len(page.Items) >= page.Total {
-			return items, nil
+			if len(items) != finalTotal {
+				if duplicateID != "" {
+					return nil, finalTotal, fmt.Errorf("%w: EagleアイテムIDの欠落または重複: %q (取得=%d, total=%d)", errEagleListPaginationDrift, duplicateID, len(items), finalTotal)
+				}
+				return nil, finalTotal, fmt.Errorf("%w: 取得件数=%d, total=%d", errEagleListPaginationDrift, len(items), finalTotal)
+			}
+			return items, finalTotal, nil
 		}
 		offset += len(page.Items)
 	}
+}
+
+func (idx *eagleHashIndex) listItemsV1(expectedTotal int) ([]eagleListItem, error) {
+	requestLimit := expectedTotal + eagleListPageLimit
+	if requestLimit < 10000 {
+		requestLimit = 10000
+	}
+	values := url.Values{}
+	values.Set("limit", fmt.Sprint(requestLimit))
+	values.Set("offset", "0")
+	var raw []eagleListItem
+	if err := idx.getJSON("/api/item/list?"+values.Encode(), &raw); err != nil {
+		return nil, err
+	}
+	if len(raw) >= requestLimit {
+		return nil, fmt.Errorf("Eagle v1アイテム一覧が上限(%d)に達しました", requestLimit)
+	}
+	seen := make(map[string]bool, len(raw))
+	items := make([]eagleListItem, 0, len(raw))
+	for _, item := range raw {
+		if item.ID == "" || seen[item.ID] {
+			return nil, fmt.Errorf("EagleアイテムIDの欠落または重複: %q", item.ID)
+		}
+		seen[item.ID] = true
+		items = append(items, item)
+	}
+	if len(items) < expectedTotal {
+		// Re-check current total from v2 to distinguish genuine truncation
+		// from items deleted between the v2 attempt and v1 fallback.
+		var check struct {
+			Total int `json:"total"`
+		}
+		if err := idx.getJSON("/api/v2/item/get?limit=1&offset=0", &check); err != nil {
+			return nil, err
+		}
+		if len(items) < check.Total {
+			return nil, fmt.Errorf("Eagle v1アイテム一覧の件数が不足しています (取得=%d, total=%d)", len(items), check.Total)
+		}
+	}
+	return items, nil
 }
 
 func supportedEagleImage(ext string) bool {
