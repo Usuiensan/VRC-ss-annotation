@@ -1,5 +1,41 @@
 # Release Notes
 
+## Version 1.1.0 - 2026-12-14
+
+v1.0.0 以降に `main` へ取り込んだ変更をまとめたリリースです。
+
+### 新機能
+
+- スクリーンショット内のバーコード・2次元コード読み取りを追加
+- VRChat 写真の監視、Eagle（Web API V2）連携、Amazon Photos 用出力を追加
+- VRChat ログの文脈タグ注釈と生ログ統合を追加し、写真メタデータを補完
+- VRChat ログ復元と `reprocess-state` を追加
+- Eagle 登録済み画像の SHA-256 ハッシュによる重複排除を追加
+- watch 起動用 bat を追加
+
+### 改善・修正
+
+- Eagle 一覧取得のページング重複・変動にリトライと v1 フォールバックを追加
+- Eagle 索引同期で `fields` パラメータを送らないよう修正
+- 退室済みユーザーの Eagle タグ付けを防止
+- rMQR / MicroQR のハングと PDF417 を独立パスへ分離し、標準 QR 検出を保護
+- 4K 画像での QR・バーコード読み取りのメモリ破壊とタイムアウト連鎖を修正
+- Print Camera のファイル名メタデータ処理と画像メタデータの優先順位を改善
+- 曜日表示フォーマットの互換対応（旧曜日フォーマット／MON 指定）
+- 監視フォルダ初期値を変更
+- 保守性向上のための責務分離などのリファクタリング
+
+### アセット
+
+- `VRCSSAnnotationTool.exe`（Windows x86-64、`main` の `a4d2be5` からビルド）
+- SHA-256: `a3ac68b987125a798493272bdc91f82aa04453ffde637a978c0a027b9be5f14f`
+
+### 検証
+
+- `go test ./...` 通過（`vrc-exif-tool`、`vrc-exif-tool/internal/zxingwasm`）
+
+---
+
 ## Version 1.0.0 - 2026-01-18
 
 ### 🎉 リリース概要
